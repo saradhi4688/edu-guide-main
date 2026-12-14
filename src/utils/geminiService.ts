@@ -1,7 +1,20 @@
 // Gemini AI Service - Real AI-powered quiz generation and analysis
-// Uses Google Gemini 2.5 Flash with official SDK
+// Uses Google Gemini free-tier models with automatic fallback via official SDK
 
 import { GoogleGenerativeAI } from '@google/generative-ai';
+
+interface ModelConfig {
+    name: string;
+    thinkingLevel: 'minimal' | 'low';
+    timeoutMs: number;
+}
+
+// Fastest model first; avoid "minimal" on gemini-4-hydrogen (use "low")
+const GEMINI_MODEL_CHAIN: ModelConfig[] = [
+    { name: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal', timeoutMs: 12000 },
+    { name: 'gemini-3.8-flash', thinkingLevel: 'low', timeoutMs: 15000 },
+    { name: 'gemini-4-hydrogen', thinkingLevel: 'low', timeoutMs: 18000 },
+];
 
 interface UserProfile {
     age: number;
@@ -50,6 +63,17 @@ interface AptitudeResults {
     detailedAnalysis?: string;
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout>;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+            reject(new Error(`Request timed out after ${timeoutMs}ms (${label})`));
+        }, timeoutMs);
+    });
+
+    return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
+
 class GeminiService {
     private genAI: GoogleGenerativeAI | null = null;
     private apiKey: string;
@@ -82,35 +106,84 @@ class GeminiService {
         this.requestCache.set(key, { data, timestamp: Date.now() });
     }
 
-    private async callGemini(prompt: string, temperature: number = 0.7): Promise<string> {
+    private isRetryableModelError(error: unknown): boolean {
+        const status = (error as { status?: number })?.status;
+        if (status === 503 || status === 429 || status === 404 || status === 408) {
+            return true;
+        }
+        const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+        return (
+            message.includes('503') ||
+            message.includes('429') ||
+            message.includes('404') ||
+            message.includes('timed out') ||
+            message.includes('timeout') ||
+            message.includes('high demand') ||
+            message.includes('overloaded') ||
+            message.includes('rate limit') ||
+            message.includes('quota') ||
+            message.includes('resource_exhausted') ||
+            message.includes('unavailable') ||
+            message.includes('not found')
+        );
+    }
+
+    private async callGemini(
+        prompt: string,
+        temperature: number = 0.7,
+        maxOutputTokens: number = 2500
+    ): Promise<string> {
         if (!this.genAI) {
             throw new Error('Gemini API key not configured. Please add your API key to .env.local file.');
         }
 
-        try {
-            const model = this.genAI.getGenerativeModel({
-                model: 'gemini-2.5-flash',
-                generationConfig: {
+        let lastError: unknown;
+
+        for (let i = 0; i < GEMINI_MODEL_CHAIN.length; i++) {
+            const cfg = GEMINI_MODEL_CHAIN[i];
+            try {
+                const generationConfig: Record<string, any> = {
                     temperature,
                     topK: 40,
                     topP: 0.95,
-                    maxOutputTokens: 8192,
-                    responseMimeType: 'application/json'
-                }
-            });
+                    maxOutputTokens,
+                    responseMimeType: 'application/json',
+                    thinkingConfig: {
+                        thinkingLevel: cfg.thinkingLevel,
+                    },
+                };
 
-            const result = await model.generateContent(prompt);
-            const response = await result.response;
-            return response.text();
-        } catch (error) {
-            console.error('Gemini API call failed:', error);
-            throw error;
+                const model = this.genAI.getGenerativeModel({
+                    model: cfg.name,
+                    generationConfig: generationConfig as any,
+                });
+
+                const result = await withTimeout(
+                    model.generateContent(prompt),
+                    cfg.timeoutMs,
+                    cfg.name
+                );
+                const response = await result.response;
+                return response.text();
+            } catch (error) {
+                lastError = error;
+                const hasFallback = i < GEMINI_MODEL_CHAIN.length - 1;
+                if (hasFallback && this.isRetryableModelError(error)) {
+                    console.warn(
+                        `⚠️ Gemini model "${cfg.name}" failed/slow, falling back to "${GEMINI_MODEL_CHAIN[i + 1].name}"`,
+                        error
+                    );
+                    continue;
+                }
+                console.error('Gemini API call failed:', error);
+                throw error;
+            }
         }
+
+        console.error('Gemini API call failed:', lastError);
+        throw lastError;
     }
 
-    /**
-     * Generate personalized quiz questions using AI
-     */
     async generateQuizQuestions(userProfile: UserProfile): Promise<QuizQuestion[]> {
         const cacheKey = this.getCacheKey('quiz', userProfile);
         const cached = this.getFromCache(cacheKey);
@@ -126,21 +199,14 @@ USER PROFILE:
 - Learning Style: ${userProfile.preferredLearningStyle}
 - Location: ${userProfile.location}
 
-TASK: Generate exactly 10 diverse, thought-provoking questions to assess this person's aptitudes, skills, and career alignment.
+TASK: Generate exactly 10 diverse, thought-provoking MCQ questions to assess aptitudes, skills, and career alignment.
 
 REQUIREMENTS:
-1. Questions should cover multiple categories: logical-tech, creative-innovation, analytical-thinking, leadership-business, scientific-research, empathy-service, practical-skills
-2. Mix question types: MCQ (factual), scenario-based (situational judgment), reasoning (analytical)
-3. Difficulty progression: 4 easy, 4 moderate, 2 hard questions
-4. Each question must relate to their interests: ${userProfile.interests.join(', ')}
-5. Age-appropriate language for ${userProfile.age} year old
-6. Include helpful hints for each question
-7. Provide 4 answer options for each question, with one correct answer
-8.No generic or vague questions; be specific and personalized
-9.Do Not include any questions that are irrelevant to their profile or interests
-10.Do not genrate any questions that are too easy or too hard for their age and education level
-11. Ensure questions are engaging, practical, and reflective of real-world scenarios
-12.Do Not genarte questions other than MCQ'S model type questions ,like descriptive, fill-in-the-blank, or essay questions.Strictly use MCQ'S model type questions only.
+1. Cover categories: logical-tech, creative-innovation, analytical-thinking, leadership-business, scientific-research, empathy-service, practical-skills
+2. Mix MCQ, scenario-based, and reasoning questions (strictly 4 options each, 1 correct answer index)
+3. Difficulty progression: 4 easy, 4 moderate, 2 hard
+4. Tailored to interests (${userProfile.interests.join(', ')}) and age ${userProfile.age}
+5. Include a short hint per question and relevantInterests array
 
 OUTPUT FORMAT (strict JSON):
 {
@@ -153,27 +219,17 @@ OUTPUT FORMAT (strict JSON):
       "difficulty": "easy",
       "questionType": "mcq",
       "hint": "Helpful hint without giving away answer",
-      "relevantInterests": ["interest1", "interest2"]
+      "relevantInterests": ["interest1"]
     }
   ]
 }
 
-Generate the quiz now. Return ONLY valid JSON, no markdown formatting.`;
+Return ONLY valid JSON.`;
 
         try {
-            const response = await this.callGemini(prompt, 0.8);
+            const response = await this.callGemini(prompt, 0.7, 3500);
+            const parsed = JSON.parse(this.cleanResponse(response));
 
-            // Clean response - remove markdown code blocks if present
-            let cleanResponse = response.trim();
-            if (cleanResponse.startsWith('```json')) {
-                cleanResponse = cleanResponse.replace(/```json\n?/g, '').replace(/```\n?/g, '');
-            } else if (cleanResponse.startsWith('```')) {
-                cleanResponse = cleanResponse.replace(/```\n?/g, '');
-            }
-
-            const parsed = JSON.parse(cleanResponse);
-
-            // Convert AI response to internal format
             const questions: QuizQuestion[] = parsed.questions.map((q: any, index: number) => ({
                 id: index + 1,
                 question: q.question,
@@ -200,9 +256,6 @@ Generate the quiz now. Return ONLY valid JSON, no markdown formatting.`;
         }
     }
 
-    /**
-     * Analyze quiz answers using AI
-     */
     async analyzeQuizAnswers(
         userProfile: UserProfile,
         questions: QuizQuestion[],
@@ -212,7 +265,6 @@ Generate the quiz now. Return ONLY valid JSON, no markdown formatting.`;
         const cached = this.getFromCache(cacheKey);
         if (cached) return cached;
 
-        // Prepare quiz data for AI
         const quizData = questions.map(q => {
             const userAnswer = answers[q.id];
             const selectedOption = q.options.find(opt => opt.value === userAnswer);
@@ -230,19 +282,16 @@ Generate the quiz now. Return ONLY valid JSON, no markdown formatting.`;
             };
         });
 
-        const prompt = `You are an expert career counselor and psychologist. Analyze this aptitude test and provide detailed insights.
+        const prompt = `Analyze this aptitude test and provide concise, high-signal insights.
 
 USER PROFILE:
-- Age: ${userProfile.age}
-- Education: ${userProfile.educationLevel}
+- Age: ${userProfile.age}, Education: ${userProfile.educationLevel}
 - Interests: ${userProfile.interests.join(', ')}
 - Career Goals: ${userProfile.careerGoals}
 - Learning Style: ${userProfile.preferredLearningStyle}
 
 QUIZ RESULTS:
-${JSON.stringify(quizData, null, 2)}
-
-TASK: Provide a comprehensive analysis of this person's aptitudes, strengths, and career alignment.
+${JSON.stringify(quizData)}
 
 OUTPUT FORMAT (strict JSON):
 {
@@ -259,44 +308,21 @@ OUTPUT FORMAT (strict JSON):
     {
       "category": "Technology & Logic",
       "strength": 85,
-      "description": "Detailed analysis of strength in this area based on quiz performance",
+      "description": "Concise analysis based on quiz performance",
       "careerAlignment": 90,
-      "nextSteps": ["Specific action 1", "Specific action 2", "Specific action 3"]
+      "nextSteps": ["Action 1", "Action 2", "Action 3"]
     }
   ],
-  "recommendedPaths": [
-    "Computer Science",
-    "Data Science",
-    "Software Engineering"
-  ],
+  "recommendedPaths": ["Career 1", "Career 2", "Career 3"],
   "confidenceScore": 82,
-  "detailedAnalysis": "Comprehensive paragraph explaining overall aptitude profile, key strengths, areas for development, and why the recommended paths are suitable."
+  "detailedAnalysis": "Concise paragraph covering strengths, areas to improve (<50 scores), and why recommendedPaths fit. Never leave recommendedPaths empty."
 }
 
-REQUIREMENTS:
-1. Provide scores (0-100) for all relevant categories based on quiz performance
-2. Generate 3-5 personalized insights with actionable next steps
-3. Recommend 3-5 career paths that align with their profile and quiz results
-4. Calculate confidence score (0-100) based on answer consistency and profile completeness
-5. Write detailed analysis in encouraging, professional tone
-6. Be specific and personalized - reference their interests and goals
-7.if any category has a low score (<50), provide constructive advice for improvement
-8.if the user is irrelevant to any category, provide alternative career suggestions ,but do not leave the recommendedPaths empty(**very very high priority**).
-
-Return ONLY valid JSON, no markdown formatting.`;
+Return ONLY valid JSON.`;
 
         try {
-            const response = await this.callGemini(prompt, 0.7);
-
-            // Clean response
-            let cleanResponse = response.trim();
-            if (cleanResponse.startsWith('```json')) {
-                cleanResponse = cleanResponse.replace(/```json\n?/g, '').replace(/```\n?/g, '');
-            } else if (cleanResponse.startsWith('```')) {
-                cleanResponse = cleanResponse.replace(/```\n?/g, '');
-            }
-
-            const parsed = JSON.parse(cleanResponse);
+            const response = await this.callGemini(prompt, 0.6, 2500);
+            const parsed = JSON.parse(this.cleanResponse(response));
 
             const results: AptitudeResults = {
                 categoryScores: parsed.categoryScores,
@@ -315,9 +341,6 @@ Return ONLY valid JSON, no markdown formatting.`;
         }
     }
 
-    /**
-     * Generate AI-powered college recommendations
-     */
     async generateCollegeRecommendations(
         userProfile: UserProfile,
         quizResults: AptitudeResults,
@@ -331,97 +354,66 @@ Return ONLY valid JSON, no markdown formatting.`;
         const cached = this.getFromCache(cacheKey);
         if (cached) return cached;
 
-        // Limit to top 20 colleges by distance to avoid token limits
-        const topColleges = colleges.slice(0, 20);
+        const topColleges = colleges.slice(0, 15);
 
-        const prompt = `You are an expert education counselor. Match this student with the best colleges from the provided list.
+        const prompt = `Rank these colleges for the student. Never return an empty recommendations array.
 
-STUDENT PROFILE:
-- Age: ${userProfile.age}
-- Interests: ${userProfile.interests.join(', ')}
-- Career Goals: ${userProfile.careerGoals}
-- Recommended Career Paths: ${quizResults.recommendedPaths.join(', ')}
+STUDENT:
+- Age: ${userProfile.age}, Interests: ${userProfile.interests.join(', ')}
+- Goals: ${userProfile.careerGoals}
+- Paths: ${quizResults.recommendedPaths.join(', ')}
 - Top Strengths: ${quizResults.personalizedInsights.slice(0, 3).map(i => i.category).join(', ')}
 
-AVAILABLE COLLEGES:
-${topColleges.map((c, i) => `${i + 1}. ${c.name} - ${c.city}, ${c.state}
-   Type: ${c.type}
-   Rating: ${c.rating}/5
-   Courses: ${c.courses.map((course: any) => course.name).slice(0, 3).join(', ')}
-`).join('\n')}
-
-TASK: Rank these colleges by fit for this student and provide match explanations.
+COLLEGES:
+${topColleges.map((c, i) => `${i + 1}. [id:${c.id}] ${c.name} (${c.city}, ${c.state},${c.type}, rating ${c.rating}/5) - Courses:${c.courses.map((course: any) => course.name).slice(0, 3).join(', ')}`).join('\n')}
 
 OUTPUT FORMAT (strict JSON):
 {
   "recommendations": [
     {
-      "collegeId": "college-id-from-list",
-      "matchScore": 95,
-      "rationale": "Specific explanation of why this college is a great fit, mentioning relevant programs, alignment with career goals, and student's strengths"
+      "collegeId": "exact-id-from-list",
+      "matchScore": 90,
+      "rationale": "2 concise sentences explaining program and goal fit."
     }
   ]
 }
 
-REQUIREMENTS:
-1. Rank ALL colleges from the list
-2. Match scores: 0-100 (consider program alignment, student interests, career goals)
-3. Rationale must be specific and personalized (2-3 sentences)
-4. Prioritize colleges with programs matching recommended career paths
-5.You should not leave reccomendations empty, even if the student is not a perfect fit for any college. Reccomend the best college possible from the list, even if the match score is low.(**very very high priority**).
-6.return only the JSON object with the recommendations array. Do not include any additional text, explanations, or markdown formatting.
-
-Return ONLY valid JSON, no markdown formatting.`;
+Return ONLY valid JSON.`;
 
         try {
-            const response = await this.callGemini(prompt, 0.6);
+            const response = await this.callGemini(prompt, 0.5, 2500);
+            const parsed = JSON.parse(this.cleanResponse(response));
 
-            let cleanResponse = response.trim();
-            if (cleanResponse.startsWith('```json')) {
-                cleanResponse = cleanResponse.replace(/```json\n?/g, '').replace(/```\n?/g, '');
-            } else if (cleanResponse.startsWith('```')) {
-                cleanResponse = cleanResponse.replace(/```\n?/g, '');
-            }
-
-            const parsed = JSON.parse(cleanResponse);
-
-            // Map AI recommendations back to college objects
-            const recommendations = parsed.recommendations.map((rec: any) => {
-                const college = topColleges.find(c => c.id === rec.collegeId);
-                return {
-                    college,
-                    matchScore: rec.matchScore,
-                    rationale: rec.rationale
-                };
-            }).filter((rec: any) => rec.college); // Remove any not found
+            const recommendations = parsed.recommendations
+                .map((rec: any) => {
+                    const college = topColleges.find(c => c.id === rec.collegeId);
+                    return {
+                        college,
+                        matchScore: rec.matchScore,
+                        rationale: rec.rationale
+                    };
+                })
+                .filter((rec: any) => rec.college);
 
             this.setCache(cacheKey, recommendations);
             return recommendations;
         } catch (error) {
             console.error('Failed to generate college recommendations:', error);
-            // Return empty array on error - caller can handle fallback
             return [];
         }
     }
 
-    /**
-     * Generate personalized streams and courses based on user profile
-     */
     async generateStreamsAndCourses(userProfile: UserProfile): Promise<any> {
         const cacheKey = this.getCacheKey('streams_courses', userProfile);
         const cached = this.getFromCache(cacheKey);
         if (cached) return cached;
 
-        const prompt = `You are an expert academic counselor. Suggest academic streams and courses for a student.
+        const prompt = `Recommend 3-4 academic streams and courses for this student.
 
-USER PROFILE:
-- Age: ${userProfile.age}
-- Education: ${userProfile.educationLevel}
+USER:
+- Age: ${userProfile.age}, Education: ${userProfile.educationLevel}
 - Interests: ${userProfile.interests.join(', ')}
-- Career Goals: ${userProfile.careerGoals}
-- Learning Style: ${userProfile.preferredLearningStyle}
-
-TASK: Recommend 3-4 academic streams (e.g., Science, Commerce, Arts, Vocational) and specific courses within them that align with this profile.
+- Goals: ${userProfile.careerGoals}, Style: ${userProfile.preferredLearningStyle}
 
 OUTPUT FORMAT (strict JSON):
 {
@@ -429,18 +421,18 @@ OUTPUT FORMAT (strict JSON):
     {
       "id": "stream_id",
       "name": "Stream Name",
-      "description": "Why this stream fits the user",
-      "icon": "Emoji",
+      "description": "Why this stream fits",
+      "icon": "🎓",
       "popularity": 85,
       "courses": [
         {
           "id": "course_id",
           "name": "Course Name",
-          "description": "Brief course description",
-          "subjects": ["Sub1", "Sub2", "Sub3"],
+          "description": "Brief description",
+          "subjects": ["Sub1", "Sub2"],
           "careers": ["Career1", "Career2"],
           "duration": "3 years",
-          "eligibility": "Eligibility criteria"
+          "eligibility": "Eligibility"
         }
       ]
     }
@@ -450,7 +442,7 @@ OUTPUT FORMAT (strict JSON):
 Return ONLY valid JSON.`;
 
         try {
-            const response = await this.callGemini(prompt, 0.7);
+            const response = await this.callGemini(prompt, 0.6, 2500);
             const parsed = JSON.parse(this.cleanResponse(response));
             this.setCache(cacheKey, parsed.streams);
             return parsed.streams;
@@ -460,22 +452,17 @@ Return ONLY valid JSON.`;
         }
     }
 
-    /**
-     * Generate detailed career paths based on user profile
-     */
     async generateCareerPaths(userProfile: UserProfile): Promise<any> {
         const cacheKey = this.getCacheKey('career_paths', userProfile);
         const cached = this.getFromCache(cacheKey);
         if (cached) return cached;
 
-        const prompt = `You are a career coach. Create detailed career roadmaps for a student.
+        const prompt = `Generate 5 concise, high-fit career roadmaps for this student.
 
-USER PROFILE:
+USER:
 - Interests: ${userProfile.interests.join(', ')}
-- Career Goals: ${userProfile.careerGoals}
+- Goals: ${userProfile.careerGoals}
 - Education: ${userProfile.educationLevel}
-
-TASK: Generate 6 detailed career paths that strongly match this profile.
 
 OUTPUT FORMAT (strict JSON):
 {
@@ -484,26 +471,26 @@ OUTPUT FORMAT (strict JSON):
       "id": "unique-id",
       "title": "Job Title",
       "field": "Industry Field",
-      "matchPercentage": 95,
+      "matchPercentage": 92,
       "salary": "₹X-Y LPA",
-      "demand": "High/Very High/Medium",
-      "growth": "Growth trend (e.g., +15% annually)",
+      "demand": "High",
+      "growth": "+15% annually",
       "description": "Brief description",
       "education": {
-        "degree": "Required Degree",
-        "duration": "Years",
-        "skills": ["Skill1", "Skill2", "Skill3"]
+        "degree": "Degree",
+        "duration": "3-4 years",
+        "skills": ["Skill1", "Skill2"]
       },
       "path": [
-        { "stage": "Education", "items": ["Step 1", "Step 2"] },
-        { "stage": "Skills", "items": ["Skill A", "Skill B"] },
-        { "stage": "Experience", "items": ["Internship type", "Project type"] },
-        { "stage": "Career", "items": ["Junior Role", "Senior Role"] }
+        { "stage": "Education", "items": ["Step 1"] },
+        { "stage": "Skills", "items": ["Skill A"] },
+        { "stage": "Experience", "items": ["Project/Internship"] },
+        { "stage": "Career", "items": ["Entry Role"] }
       ],
-      "exams": ["Exam 1", "Exam 2"],
-      "companies": ["Company 1", "Company 2"],
+      "exams": ["Exam 1"],
+      "companies": ["Company 1"],
       "resources": [
-        { "title": "Resource Name", "type": "Course/Book", "url": "#" }
+        { "title": "Resource Name", "type": "Course", "url": "#" }
       ]
     }
   ]
@@ -512,7 +499,7 @@ OUTPUT FORMAT (strict JSON):
 Return ONLY valid JSON.`;
 
         try {
-            const response = await this.callGemini(prompt, 0.7);
+            const response = await this.callGemini(prompt, 0.6, 3000);
             const parsed = JSON.parse(this.cleanResponse(response));
             this.setCache(cacheKey, parsed.careerPaths);
             return parsed.careerPaths;
@@ -522,74 +509,70 @@ Return ONLY valid JSON.`;
         }
     }
 
-    /**
-     * Generate comprehensive details for a specific career path
-     */
     async generateCareerPathDetails(careerTitle: string, userProfile: UserProfile): Promise<any> {
         const cacheKey = this.getCacheKey('career_details', { careerTitle, userProfile });
         const cached = this.getFromCache(cacheKey);
         if (cached) return cached;
 
-        const prompt = `You are an expert career counselor. Create a comprehensive career guide for "${careerTitle}" tailored to this student.
-        
-USER PROFILE:
+        const prompt = `Create a concise career guide for "${careerTitle}" tailored to:
 - Interests: ${userProfile.interests.join(', ')}
-- Career Goals: ${userProfile.careerGoals}
+- Goals: ${userProfile.careerGoals}
 
-OUTPUT FORMAT (strict JSON matching this structure):
+OUTPUT FORMAT (strict JSON):
 {
   "title": "${careerTitle}",
   "field": "Industry Name",
-  "description": "2-3 sentences overview",
+  "description": "2 sentences overview",
   "salaryRange": "₹X-Y LPA",
-  "demandLevel": "High/Very High",
-  "growthProjection": "XX%",
-  "workEnvironment": "Office/Remote/Hybrid",
-  "personalityFit": "Who fits this role?",
+  "demandLevel": "High",
+  "growthProjection": "15%",
+  "workEnvironment": "Hybrid",
+  "personalityFit": "Who fits this role",
   "matchPercentage": 90,
   "progression": [
     {
       "level": "Entry Level",
-      "title": "Job Title",
+      "title": "Junior Title",
       "duration": "0-2 years",
       "salary": "₹X-Y LPA",
-      "responsibilities": ["Task 1", "Task 2"],
-      "skills": ["Skill 1", "Skill 2"]
+      "responsibilities": ["Task 1"],
+      "skills": ["Skill 1"]
     },
     {
       "level": "Mid Level",
-      "title": "Senior Title",
+      "title": "Mid Title",
       "duration": "2-5 years",
       "salary": "₹X-Y LPA",
-      "responsibilities": ["Task 1", "Task 2"],
-      "skills": ["Skill 1", "Skill 2"]
+      "responsibilities": ["Task 1"],
+      "skills": ["Skill 1"]
     }
   ],
   "education": {
-    "degree": "Required Degree",
-    "duration": "Years",
-    "subjects": ["Sub 1", "Sub 2"],
-    "topColleges": ["College 1", "College 2"],
+    "degree": "Degree",
+    "duration": "3-4 years",
+    "subjects": ["Sub 1"],
+    "topColleges": ["College 1"],
     "averageFees": "₹X LPA"
   },
   "skills": {
-    "technical": ["Tech Skill 1", "Tech Skill 2"],
-    "soft": ["Soft Skill 1", "Soft Skill 2"],
-    "emerging": ["Future Skill 1"]
+    "technical": ["Skill 1"],
+    "soft": ["Skill 1"],
+    "emerging": ["Skill 1"]
   },
-  "dailyTasks": ["Task 1", "Task 2", "Task 3"],
-  "challenges": ["Challenge 1", "Challenge 2"],
-  "rewards": ["Reward 1", "Reward 2"],
+  "dailyTasks": ["Task 1", "Task 2"],
+  "challenges": ["Challenge 1"],
+  "rewards": ["Reward 1"],
   "industryInsights": {
-    "topCompanies": ["Comp 1", "Comp 2"],
-    "locations": ["City 1", "City 2"],
-    "trends": ["Trend 1", "Trend 2"]
+    "topCompanies": ["Company 1"],
+    "locations": ["City 1"],
+    "trends": ["Trend 1"]
   }
 }
+
 Return ONLY valid JSON.`;
 
         try {
-            const response = await this.callGemini(prompt, 0.7);
+            const response = await this.callGemini(prompt, 0.6, 2500);
             const parsed = JSON.parse(this.cleanResponse(response));
             this.setCache(cacheKey, parsed);
             return parsed;
@@ -599,23 +582,16 @@ Return ONLY valid JSON.`;
         }
     }
 
-    /**
-     * Get AI insights for a specific college
-     */
     async getCollegeInsights(collegeName: string, userProfile: UserProfile): Promise<any> {
         const cacheKey = this.getCacheKey('college_insights', { collegeName, userProfile });
         const cached = this.getFromCache(cacheKey);
         if (cached) return cached;
 
-        const prompt = `Analyze how well "${collegeName}" fits this student profile:
-Interests: ${userProfile.interests.join(', ')}
-Goals: ${userProfile.careerGoals}
-
-Provide a brief, personalized insight (2-3 sentences) on why this college might be a good or bad fit.
-Return JSON: { "insight": "Your insight here", "matchLevel": "High/Medium/Low" }`;
+        const prompt = `Analyze fit of "${collegeName}" for interests: ${userProfile.interests.join(', ')}, goals: ${userProfile.careerGoals}.
+Return ONLY JSON: { "insight": "2 sentences max", "matchLevel": "High" }`;
 
         try {
-            const response = await this.callGemini(prompt, 0.6);
+            const response = await this.callGemini(prompt, 0.5, 512);
             const parsed = JSON.parse(this.cleanResponse(response));
             this.setCache(cacheKey, parsed);
             return parsed;
@@ -631,18 +607,13 @@ Return JSON: { "insight": "Your insight here", "matchLevel": "High/Medium/Low" }
         } else if (clean.startsWith('```')) {
             clean = clean.replace(/```\n?/g, '');
         }
-        return clean;
+        return clean.trim();
     }
 
-    /**
-     * Check if API key is configured
-     */
     isConfigured(): boolean {
         return !!(this.apiKey && this.apiKey !== 'your_api_key_here');
     }
 }
 
-// Export singleton instance
 export const geminiService = new GeminiService();
 export type { UserProfile, QuizQuestion, AptitudeResults, PersonalizedInsight };
-
